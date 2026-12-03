@@ -1,0 +1,232 @@
+{
+  "reasons": [
+    {
+      "reason": "invalid_field",
+      "params": [
+        "field",
+        "rule"
+      ]
+    },
+    {
+      "reason": "conflict"
+    },
+    {
+      "reason": "stale_version",
+      "params": [
+        "current_version"
+      ]
+    },
+    {
+      "reason": "key_reused"
+    },
+    {
+      "reason": "invalid_page_token"
+    },
+    {
+      "reason": "page_size_negative"
+    },
+    {
+      "reason": "bill_not_found"
+    },
+    {
+      "reason": "payment_not_found"
+    },
+    {
+      "reason": "adjustment_not_found"
+    },
+    {
+      "reason": "template_not_found"
+    },
+    {
+      "reason": "not_allowed",
+      "params": [
+        "what"
+      ]
+    },
+    {
+      "reason": "owner_only"
+    },
+    {
+      "reason": "manager_only"
+    },
+    {
+      "reason": "not_a_member",
+      "params": [
+        "user_id"
+      ]
+    },
+    {
+      "reason": "bill_not_active",
+      "params": [
+        "lifecycle"
+      ]
+    },
+    {
+      "reason": "bill_has_payments"
+    },
+    {
+      "reason": "operation_in_flight"
+    },
+    {
+      "reason": "visibility_change_not_allowed",
+      "params": [
+        "why"
+      ]
+    },
+    {
+      "reason": "personal_not_transferable"
+    },
+    {
+      "reason": "unknown_currency",
+      "params": [
+        "currency"
+      ]
+    },
+    {
+      "reason": "currency_mismatch",
+      "params": [
+        "bill_currency",
+        "account_currency"
+      ]
+    },
+    {
+      "reason": "category_not_found"
+    },
+    {
+      "reason": "category_archived"
+    },
+    {
+      "reason": "category_kind_mismatch",
+      "params": [
+        "direction"
+      ]
+    },
+    {
+      "reason": "category_protected"
+    },
+    {
+      "reason": "payment_exceeds_remaining",
+      "params": [
+        "remaining_minor"
+      ]
+    },
+    {
+      "reason": "nothing_to_pay"
+    },
+    {
+      "reason": "items_total_mismatch"
+    },
+    {
+      "reason": "too_many_items"
+    },
+    {
+      "reason": "item_invalid",
+      "params": [
+        "field",
+        "rule"
+      ]
+    },
+    {
+      "reason": "discount_invalid",
+      "params": [
+        "kind"
+      ]
+    },
+    {
+      "reason": "discount_zero"
+    },
+    {
+      "reason": "amount_below_paid",
+      "params": [
+        "min_minor"
+      ]
+    },
+    {
+      "reason": "adjustment_wrong_direction",
+      "params": [
+        "type"
+      ]
+    },
+    {
+      "reason": "amount_unchanged"
+    },
+    {
+      "reason": "amount_zero"
+    },
+    {
+      "reason": "adjustment_not_reversible",
+      "params": [
+        "type"
+      ]
+    },
+    {
+      "reason": "adjustment_already_reversed"
+    },
+    {
+      "reason": "adjustment_superseded"
+    },
+    {
+      "reason": "payment_not_in_review"
+    },
+    {
+      "reason": "payment_cannot_restore",
+      "params": [
+        "review_reason"
+      ]
+    },
+    {
+      "reason": "invalid_decision"
+    },
+    {
+      "reason": "finance_rejected",
+      "params": [
+        "finance_reason",
+        "message",
+        "code"
+      ]
+    },
+    {
+      "reason": "finance_unavailable"
+    },
+    {
+      "reason": "operation_abandoned"
+    },
+    {
+      "reason": "template_not_active",
+      "params": [
+        "status"
+      ]
+    },
+    {
+      "reason": "template_ended"
+    },
+    {
+      "reason": "invalid_recurrence",
+      "params": [
+        "message"
+      ]
+    },
+    {
+      "reason": "start_too_old",
+      "params": [
+        "max_months"
+      ]
+    },
+    {
+      "reason": "end_before_start"
+    },
+    {
+      "reason": "invalid_timezone",
+      "params": [
+        "timezone"
+      ]
+    },
+    {
+      "reason": "invalid_filter",
+      "params": [
+        "field",
+        "value"
+      ]
+    }
+  ]
+}
