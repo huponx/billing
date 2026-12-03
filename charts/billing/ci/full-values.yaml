@@ -1,0 +1,26 @@
+application:
+  deployment:
+    replicas: 2
+    container:
+      image:
+        tag: "v2026.08.1-release-e1f4018"
+  ingress:
+    enabled: false
+  secrets:
+    - name: POSTGRES_PASSWORD
+      secretName: data-user-rw
+      key: password
+    - name: BILLING_CLIENT_SECRET
+      secretName: billing-client
+      key: secret
+  config:
+    data:
+      BILLING_ISSUER: https://auth.example.com
+      BILLING_TOKEN_URL: http://identity.application.svc.cluster.local:8080/oauth2/token
+      BILLING_CLIENT_ID: billing
+      BILLING_WORKSPACE_ADDR: workspace.application.svc.cluster.local:9090
+      BILLING_FINANCE_ADDR: finance.application.svc.cluster.local:9090
+      BILLING_JWKS_URL: http://identity.application.svc.cluster.local:8080/.well-known/jwks.json
+      POSTGRES_HOST: postgres.infrastructure.svc.cluster.local
+      POSTGRES_USER: app_rw
+      POSTGRES_DB: app
