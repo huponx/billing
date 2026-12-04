@@ -499,7 +499,7 @@ func TestTemplateDiscountAndReprice(t *testing.T) {
 	// once re-priced a period is still provisional: the next template change re-prices it again
 	r2, err := e.update(e.member, r.Template, func(q *billingv1.UpdateTemplateRequest) {
 		q.RepriceOpenInstances = true
-		q.ClearDefaultDiscount = true
+		q.UnsetDefaultDiscount = true
 	})
 	e.ok(err)
 	if a, _ := summary(r2.Reprice); a != 9 { // the six of before and the three periods generated later at 2.5%
