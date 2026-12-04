@@ -557,7 +557,7 @@ func (s *Store) UpdateTemplate(ctx context.Context, a Actor, req *billingv1.Upda
 			}
 		}
 		switch {
-		case req.GetClearDefaultDiscount():
+		case req.GetUnsetDefaultDiscount():
 			t.DiscKind, t.DiscValue = "", 0
 		case req.GetDefaultDiscount() != nil && req.GetDefaultDiscount().GetKind() != "":
 			t.DiscKind, t.DiscValue = req.GetDefaultDiscount().GetKind(), req.GetDefaultDiscount().GetValue()
