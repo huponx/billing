@@ -52,7 +52,7 @@ type Invoice struct {
 	// Items are the lines of the invoice; empty when the provider sent none or they do not add up to the amount.
 	Items []itemRow
 	// the bill consumer settings of the connection
-	Direction, Visibility, AssigneeID, CategoryID string
+	Direction, Visibility, AssigneeID, CategoryID, AccountID string
 }
 
 // ImportResult says what an import did.
@@ -82,6 +82,7 @@ type invoicePayload struct {
 		Visibility        string `json:"visibility"`
 		AssigneeID        string `json:"assigneeId"`
 		FinanceCategoryID string `json:"financeCategoryId"`
+		FinanceAccountID  string `json:"financeAccountId"`
 	} `json:"_settings"`
 	// Provider is added by the integration service: the provider the record comes from.
 	Provider struct {
@@ -182,6 +183,9 @@ func ParseInvoice(ch *integrationv1.Change, rec *integrationv1.Record) (Invoice,
 	if p.Settings.FinanceCategoryID != "" && checkUUID("category", p.Settings.FinanceCategoryID) == nil {
 		inv.CategoryID = p.Settings.FinanceCategoryID
 	}
+	if p.Settings.FinanceAccountID != "" && checkUUID("account", p.Settings.FinanceAccountID) == nil {
+		inv.AccountID = p.Settings.FinanceAccountID
+	}
 	inv.ProviderName = trim(p.Provider.Name)
 	inv.Items = invoiceItems(p.Items, inv.AmountMinor)
 	return inv, nil
@@ -224,11 +228,11 @@ func (s *Store) importInvoice(ctx context.Context, tx pgx.Tx, inv Invoice) (Impo
 	}
 	var id string
 	err := tx.QueryRow(ctx, `INSERT INTO billing_bills (workspace_id, direction, name, note, finance_category_id, counterparty, visibility, owner_id, assignee_id,
-			currency, expected_minor, amount_minor, issued_on, due_on, created_by, source, connection_id, external_id, provider_paid, source_label)
-		VALUES ($1, $2, $3, $4, $5::uuid, '', $6, $7::uuid, $8::uuid, $9, $10, $10, $11::date, $12::date, $7::uuid, 'integration', $13::uuid, $14, $15, left($16, 100))
+			currency, expected_minor, amount_minor, issued_on, due_on, created_by, source, connection_id, external_id, provider_paid, source_label, default_account_id)
+		VALUES ($1, $2, $3, $4, $5::uuid, '', $6, $7::uuid, $8::uuid, $9, $10, $10, $11::date, $12::date, $7::uuid, 'integration', $13::uuid, $14, $15, left($16, 100), $17::uuid)
 		ON CONFLICT (connection_id, external_id) WHERE connection_id IS NOT NULL DO NOTHING RETURNING id::text`,
 		inv.WorkspaceID, inv.Direction, inv.Name, note, nz(inv.CategoryID), inv.Visibility, inv.OwnerID, assignee,
-		inv.Currency, inv.AmountMinor, inv.IssuedOn, inv.DueOn, inv.ConnectionID, inv.ExternalID, inv.Paid, inv.ProviderName).Scan(&id)
+		inv.Currency, inv.AmountMinor, inv.IssuedOn, inv.DueOn, inv.ConnectionID, inv.ExternalID, inv.Paid, inv.ProviderName, nz(inv.AccountID)).Scan(&id)
 	if err == nil {
 		res.BillID, res.Created = id, true
 		if len(inv.Items) > 0 {

@@ -19,7 +19,7 @@ type billRow struct {
 	IssuedOn, DueOn, Lifecycle, CancelReason        string
 	Version                                         int64
 	LastPaidOn                                      string
-	Source, SourceLabel                             string
+	Source, SourceLabel, DefaultAccountID           string
 	CreatedAt                                       time.Time
 	Reserved, Discount                              int64
 	Waived                                          bool
@@ -37,7 +37,7 @@ const billCols = `b.id::text, b.workspace_id::text, COALESCE(b.template_id::text
 	b.amount_minor = 0 AND EXISTS (SELECT 1 FROM billing_adjustments w WHERE w.bill_id = b.id AND w.adjustment_type = 'waiver'),
 	(SELECT count(*) FROM billing_payments p WHERE p.bill_id = b.id AND p.review_reason IS NOT NULL)
 		+ (SELECT count(*) FROM billing_payment_operations o WHERE o.bill_id = b.id AND o.status = 'RECONCILIATION_REQUIRED'),
-	` + lastPaidOn + `, b.source, b.source_label`
+	` + lastPaidOn + `, b.source, b.source_label, COALESCE(b.default_account_id::text, '')`
 
 // lastPaidOn is the date of the latest valid payment of the bill (” when none): the list of the done bills is grouped by it.
 const lastPaidOn = `COALESCE((SELECT max(p.paid_on)::text FROM billing_payments p WHERE p.bill_id = b.id AND p.state = 'valid'), '')`
@@ -46,7 +46,7 @@ func scanBill(r pgx.Row) (billRow, error) {
 	var b billRow
 	err := r.Scan(&b.ID, &b.WorkspaceID, &b.TemplateID, &b.PeriodOn, &b.Direction, &b.Name, &b.Note, &b.CategoryID, &b.Counterparty,
 		&b.Visibility, &b.OwnerID, &b.AssigneeID, &b.Currency, &b.Expected, &b.Amount, &b.Paid, &b.IssuedOn, &b.DueOn, &b.Lifecycle,
-		&b.CancelReason, &b.Version, &b.CreatedAt, &b.Reserved, &b.Discount, &b.Waived, &b.Attention, &b.LastPaidOn, &b.Source, &b.SourceLabel)
+		&b.CancelReason, &b.Version, &b.CreatedAt, &b.Reserved, &b.Discount, &b.Waived, &b.Attention, &b.LastPaidOn, &b.Source, &b.SourceLabel, &b.DefaultAccountID)
 	return b, err
 }
 
@@ -77,7 +77,7 @@ func (b billRow) proto(a Actor, today string) *billingv1.Bill {
 		Currency: b.Currency, ExpectedMinor: b.Expected, AmountMinor: b.Amount, PaidMinor: b.Paid, RemainingMinor: b.Remaining(),
 		IssuedOn: b.IssuedOn, DueOn: b.DueOn, Lifecycle: b.Lifecycle, Status: status.Derive(b.Lifecycle, b.Amount, b.Paid, b.DueOn, today),
 		Waived: b.Waived, DiscountMinor: b.Discount, NeedsAttentionCount: b.Attention, Version: b.Version,
-		CreatedAt: timestamppb.New(b.CreatedAt), CancelReason: b.CancelReason, CanWrite: b.writableBy(a), LastPaidOn: b.LastPaidOn, Source: b.Source, SourceLabel: b.SourceLabel,
+		CreatedAt: timestamppb.New(b.CreatedAt), CancelReason: b.CancelReason, CanWrite: b.writableBy(a), LastPaidOn: b.LastPaidOn, Source: b.Source, SourceLabel: b.SourceLabel, DefaultAccountId: b.DefaultAccountID,
 	}
 }
 
