@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -13,6 +12,7 @@ import (
 	"github.com/huponx/gocommon/apperror"
 	"github.com/huponx/gocommon/authn"
 	"github.com/huponx/gocommon/financeclient"
+	"github.com/huponx/gocommon/identityclient"
 	"github.com/huponx/gocommon/realtime"
 	"github.com/huponx/gocommon/workspaceclient"
 	billingv1 "github.com/huponx/protogen/go/billing/v1"
@@ -22,7 +22,7 @@ import (
 )
 
 // These tests need a database migrated to V74 or later: BILLING_TEST_POSTGRES_URL (the realtime one also
-// BILLING_TEST_REDIS_URL). They create their own users and workspaces and delete everything they made.
+// BILLING_TEST_REDIS_URL). They make up their own users and workspaces (ids only; the workspace service is the fake of gocommon/workspaceclient) and delete the billing rows of what they made.
 
 type tenv struct {
 	t    *testing.T
@@ -31,7 +31,9 @@ type tenv struct {
 	svc  *Service
 	fake *workspaceclient.Fake
 	fin  *financeclient.Fake
-	pfx  string
+	dir  *workspaceclient.FakeDirectory
+	ids  *identityclient.Fake
+	wss  []string
 	ws   string
 }
 
@@ -46,23 +48,15 @@ func newEnv(t *testing.T) *tenv {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	e := &tenv{t: t, pool: pool, fake: workspaceclient.NewFake(), fin: financeclient.NewFake(), pfx: fmt.Sprintf("bsv%d", time.Now().UnixNano())}
+	e := &tenv{t: t, pool: pool, fake: workspaceclient.NewFake(), fin: financeclient.NewFake(), dir: workspaceclient.NewFakeDirectory(), ids: identityclient.NewFake()}
 	e.st = store.NewFromPool(pool)
 	e.st.SetFinance(e.fin)
+	e.st.SetDirectory(e.dir)
+	e.st.SetUsers(e.ids)
 	e.svc = New(e.st, e.fake)
 	t.Cleanup(func() {
-		ctx := context.Background()
-		wsq := `SELECT id FROM workspace_workspaces WHERE created_by IN (SELECT id FROM identity_users WHERE email LIKE $1)`
-		for _, q := range []string{
-			`DELETE FROM billing_adjustments WHERE workspace_id IN (` + wsq + `)`,
-			`DELETE FROM billing_payments WHERE workspace_id IN (` + wsq + `)`,
-			`DELETE FROM billing_payment_operations WHERE workspace_id IN (` + wsq + `)`,
-			`DELETE FROM billing_bills WHERE workspace_id IN (` + wsq + `)`,
-			`DELETE FROM billing_templates WHERE workspace_id IN (` + wsq + `)`,
-			`DELETE FROM workspace_workspaces WHERE created_by IN (SELECT id FROM identity_users WHERE email LIKE $1)`,
-			`DELETE FROM identity_users WHERE email LIKE $1`,
-		} {
-			_, _ = pool.Exec(ctx, q, e.pfx+"%")
+		for _, ws := range e.wss {
+			_ = e.st.DeleteWorkspace(context.Background(), ws)
 		}
 	})
 	return e
@@ -70,30 +64,24 @@ func newEnv(t *testing.T) *tenv {
 
 func (e *tenv) user(name string) (string, context.Context) {
 	e.t.Helper()
-	var id string
-	if err := e.pool.QueryRow(context.Background(), `INSERT INTO identity_users (email, name) VALUES ($1, $2) RETURNING id::text`,
-		e.pfx+"-"+name+"@example.test", name).Scan(&id); err != nil {
-		e.t.Fatal(err)
-	}
+	id := uuid.NewString()
+	e.ids.Set(identityclient.User{ID: id, Name: name, Email: name + "@example.test"})
 	return id, authn.WithPrincipal(context.Background(), &authn.Principal{Subject: id, ClientID: "gatekeeper"})
 }
 
 func (e *tenv) family(owner string) string {
 	e.t.Helper()
-	var id string
-	if err := e.pool.QueryRow(context.Background(), `INSERT INTO workspace_workspaces (kind, name, created_by) VALUES ('family', 'Home', $1) RETURNING id::text`, owner).Scan(&id); err != nil {
-		e.t.Fatal(err)
-	}
-	_, _ = e.pool.Exec(context.Background(), `INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'owner')`, id, owner)
+	id := uuid.NewString()
+	e.dir.AddWorkspace(id, workspaceclient.Family, "Home")
+	e.dir.SetMember(id, owner, workspaceclient.Owner)
+	e.wss = append(e.wss, id)
 	e.fake.Set(owner, id, workspaceclient.Membership{Role: workspaceclient.Owner, Kind: workspaceclient.Family})
 	return id
 }
 
 func (e *tenv) join(ws, user string, role workspaceclient.Role) {
 	e.t.Helper()
-	if _, err := e.pool.Exec(context.Background(), `INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, $3)`, ws, user, string(role)); err != nil {
-		e.t.Fatal(err)
-	}
+	e.dir.SetMember(ws, user, role)
 	e.fake.Set(user, ws, workspaceclient.Membership{Role: role, Kind: workspaceclient.Family})
 }
 
@@ -262,4 +250,30 @@ func TestWritesReachTheWorkspaceOnly(t *testing.T) {
 	// the other workspace heard nothing of all this
 	expectNone(t, theirs)
 	_ = financev1.TransactionType_TRANSACTION_TYPE_EXPENSE
+}
+
+// ResetWorkspaceData with remove = true is the delete of a workspace: the settings go too; without it they stay.
+func TestResetWorkspaceDataRemove(t *testing.T) {
+	e := newEnv(t)
+	owner, octx := e.user("owner")
+	ws := e.family(owner)
+	_, err := e.svc.CreateBill(octx, createBill(ws, 1000))
+	e.ok(err)
+	_, err = e.st.Timezone(octx, ws) // the settings row
+	e.ok(err)
+	settings := func() int {
+		var n int
+		e.ok(e.pool.QueryRow(context.Background(), `SELECT count(*) FROM billing_workspace_settings WHERE workspace_id = $1`, ws).Scan(&n))
+		return n
+	}
+	_, err = e.svc.ResetWorkspaceData(context.Background(), &billingv1.ResetWorkspaceDataRequest{WorkspaceId: ws})
+	e.ok(err)
+	if settings() != 1 {
+		t.Fatal("a reset keeps the settings")
+	}
+	_, err = e.svc.ResetWorkspaceData(context.Background(), &billingv1.ResetWorkspaceDataRequest{WorkspaceId: ws, Remove: true})
+	e.ok(err)
+	if settings() != 0 {
+		t.Fatal("a delete removes the settings")
+	}
 }

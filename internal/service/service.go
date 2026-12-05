@@ -184,7 +184,11 @@ func (s *Service) ResetWorkspaceData(ctx context.Context, req *billingv1.ResetWo
 	if _, err := uuid.Parse(id); err != nil {
 		return nil, apperror.InvalidArgument("workspace_id must be a uuid").WithReason(store.ReasonInvalidField, "field", "workspace_id", "rule", "uuid")
 	}
-	if err := s.st.ResetWorkspace(ctx, id); err != nil {
+	clear := s.st.ResetWorkspace
+	if req.GetRemove() { // the workspace is being deleted: the settings go too
+		clear = s.st.DeleteWorkspace
+	}
+	if err := clear(ctx, id); err != nil {
 		return nil, err
 	}
 	s.publish(ctx, id, EntityBills)

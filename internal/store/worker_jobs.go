@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/huponx/gocommon/apperror"
+	"github.com/huponx/gocommon/workspaceclient"
 	"github.com/jackc/pgx/v5"
 	"google.golang.org/grpc/codes"
 )
@@ -149,28 +150,67 @@ func (s *Store) NotifyWorkspaces(ctx context.Context, scope []string, now time.T
 }
 
 // DueBills lists the open bills of a workspace due from 7 days before today to 3 days after, with who may be told.
+// The name of the workspace and its members come from the workspace service; a workspace it does not know has no due
+// bills here.
 func (s *Store) DueBills(ctx context.Context, workspaceID string, today time.Time) ([]DueBill, error) {
-	rows, err := s.pool.Query(ctx, `SELECT b.id::text, b.workspace_id::text, COALESCE(NULLIF(w.name, ''), 'Bill'), b.name, b.direction, b.counterparty, b.currency,
-			b.amount_minor, b.paid_minor, b.due_on,
-			ARRAY(SELECT DISTINCT m.user_id::text FROM workspace_members m WHERE m.workspace_id = b.workspace_id
-				AND (m.user_id = b.owner_id OR (b.visibility = 'shared' AND m.user_id = b.assignee_id)) ORDER BY 1)
-		FROM billing_bills b JOIN workspace_workspaces w ON w.id = b.workspace_id
+	rows, err := s.pool.Query(ctx, `SELECT b.id::text, b.workspace_id::text, b.name, b.direction, b.counterparty, b.currency,
+			b.amount_minor, b.paid_minor, b.due_on, b.owner_id::text, b.assignee_id::text, b.visibility
+		FROM billing_bills b
 		WHERE b.workspace_id = $1::uuid AND b.lifecycle = 'active' AND b.amount_minor > 0 AND b.paid_minor < b.amount_minor
 		AND b.due_on BETWEEN $2::date - 7 AND $2::date + 3 ORDER BY b.due_on, b.id`, workspaceID, fmtDate(today))
 	if err != nil {
 		return nil, wrapDB(err)
 	}
 	defer rows.Close()
-	var out []DueBill
+	type row struct {
+		d                           DueBill
+		owner, assignee, visibility string
+	}
+	var list []row
 	for rows.Next() {
-		var d DueBill
-		if err := rows.Scan(&d.ID, &d.WorkspaceID, &d.WorkspaceName, &d.Name, &d.Direction, &d.Counterparty, &d.Currency, &d.Amount, &d.Paid, &d.DueOn, &d.Recipients); err != nil {
+		var r row
+		d := &r.d
+		if err := rows.Scan(&d.ID, &d.WorkspaceID, &d.Name, &d.Direction, &d.Counterparty, &d.Currency, &d.Amount, &d.Paid, &d.DueOn, &r.owner, &r.assignee, &r.visibility); err != nil {
 			return nil, wrapDB(err)
 		}
 		d.DueOn = time.Date(d.DueOn.Year(), d.DueOn.Month(), d.DueOn.Day(), 0, 0, 0, 0, time.UTC)
-		out = append(out, d)
+		list = append(list, r)
 	}
-	return out, wrapDB(rows.Err())
+	if err := rows.Err(); err != nil {
+		return nil, wrapDB(err)
+	}
+	if len(list) == 0 {
+		return nil, nil
+	}
+	if s.dir == nil {
+		return nil, errors.New("billing store: the workspace directory is not set")
+	}
+	got, err := s.dir.BatchGet(ctx, []string{workspaceID})
+	if err != nil {
+		return nil, err
+	}
+	ws, ok := got[workspaceID]
+	if !ok {
+		return nil, nil
+	}
+	member := map[string]bool{}
+	for _, m := range ws.Members {
+		member[m.UserID] = true
+	}
+	name := workspaceLabel(ws.Name)
+	out := make([]DueBill, 0, len(list))
+	for _, r := range list {
+		r.d.WorkspaceName = name
+		if member[r.owner] {
+			r.d.Recipients = append(r.d.Recipients, r.owner)
+		}
+		if r.visibility == "shared" && r.assignee != r.owner && member[r.assignee] {
+			r.d.Recipients = append(r.d.Recipients, r.assignee)
+		}
+		slices.Sort(r.d.Recipients)
+		out = append(out, r.d)
+	}
+	return out, nil
 }
 
 // ---- following Finance ----
@@ -360,13 +400,88 @@ type Handed struct {
 
 const handOverBatch = 200
 
+// directoryBatch is how many workspaces TransferDepartedOwners asks the workspace service about in one call.
+const directoryBatch = 100
+
+// membership is what the SQL of the hand-over gets instead of a join with workspace_members: pairs (workspace, user)
+// of members and (workspace, user) of owners, as parallel arrays.
+type membership struct{ wsIDs, userIDs, ownerWS, ownerIDs []string }
+
+func newMembership(entries map[string]workspaceclient.Entry) membership {
+	var m membership
+	for id, e := range entries {
+		for _, mem := range e.Members {
+			m.wsIDs = append(m.wsIDs, id)
+			m.userIDs = append(m.userIDs, mem.UserID)
+			if mem.Role == workspaceclient.Owner {
+				m.ownerWS = append(m.ownerWS, id)
+				m.ownerIDs = append(m.ownerIDs, mem.UserID)
+			}
+		}
+	}
+	return m
+}
+
+// forWorkspaceBatches calls fn for every batch of at most directoryBatch workspaces of the scope that have a row of
+// `table` matching cond (the keyset is the workspace id), with their members as the workspace service reports them
+// now. A workspace the service does not know is left out: nothing is changed in it.
+func (s *Store) forWorkspaceBatches(ctx context.Context, table, cond string, scope []string, fn func(ids []string, m membership) (stop bool, err error)) error {
+	if s.dir == nil {
+		return errors.New("billing store: the workspace directory is not set")
+	}
+	after := "00000000-0000-0000-0000-000000000000"
+	for {
+		rows, err := s.pool.Query(ctx, fmt.Sprintf(`SELECT DISTINCT workspace_id::text FROM %s WHERE %s AND workspace_id > $1::uuid
+			AND ($2::uuid[] IS NULL OR workspace_id = ANY($2::uuid[])) ORDER BY 1 LIMIT $3`, table, cond), after, scope, directoryBatch)
+		if err != nil {
+			return wrapDB(err)
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return wrapDB(err)
+			}
+			ids = append(ids, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return wrapDB(err)
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		after = ids[len(ids)-1]
+		entries, err := s.dir.BatchGet(ctx, ids)
+		if err != nil {
+			return err
+		}
+		known := ids[:0:0]
+		for _, id := range ids {
+			if _, ok := entries[id]; ok {
+				known = append(known, id)
+			}
+		}
+		if len(known) > 0 {
+			if stop, err := fn(known, newMembership(entries)); err != nil || stop {
+				return err
+			}
+		}
+		if len(ids) < directoryBatch {
+			return nil
+		}
+	}
+}
+
 // TransferDepartedOwners is the fallback of the guard of the workspace service (which refuses a leave while the member
 // owns shared work, and fails open): a shared bill or template whose owner is no longer a member goes to the owner of
 // the workspace, with an audit row; so does the assignee of a shared bill or template who is no longer a member (they
 // could not act on it). A personal template of a member who left is paused (their personal bills stay, seen by no one).
+// Who is a member comes from the workspace service, a batch of workspaces at a time, and goes into the statements as
+// arrays; a bill whose workspace the service does not know is left alone.
 func (s *Store) TransferDepartedOwners(ctx context.Context, scope []string) (OwnerHandOver, error) {
 	var out OwnerHandOver
-	var handed []Handed
 	for _, kind := range []struct {
 		table, action string
 		count         *int
@@ -375,117 +490,43 @@ func (s *Store) TransferDepartedOwners(ctx context.Context, scope []string) (Own
 		{"billing_bills", ActionBillTransferred, &out.Bills, true},
 		{"billing_templates", ActionTemplateTransferred, &out.Templates, false},
 	} {
-		for {
-			n := 0
-			err := s.tx(ctx, func(tx pgx.Tx) error {
-				n = 0
-				handed = nil
-				rows, err := tx.Query(ctx, fmt.Sprintf(`WITH cand AS (
-						SELECT b.id, b.workspace_id, b.owner_id AS old_owner, b.assignee_id AS old_assignee,
-							CASE WHEN EXISTS (SELECT 1 FROM workspace_members m WHERE m.workspace_id = b.workspace_id AND m.user_id = b.owner_id) THEN b.owner_id ELSE wo.user_id END AS new_owner
-						FROM %[1]s b JOIN workspace_members wo ON wo.workspace_id = b.workspace_id AND wo.role = 'owner'
-						WHERE b.visibility = 'shared' AND ($1::uuid[] IS NULL OR b.workspace_id = ANY($1::uuid[]))
-							AND (NOT EXISTS (SELECT 1 FROM workspace_members m WHERE m.workspace_id = b.workspace_id AND m.user_id = b.owner_id)
-								OR NOT EXISTS (SELECT 1 FROM workspace_members m WHERE m.workspace_id = b.workspace_id AND m.user_id = b.assignee_id))
-						ORDER BY b.id LIMIT $2 FOR UPDATE OF b SKIP LOCKED)
-					UPDATE %[1]s b SET owner_id = c.new_owner,
-						assignee_id = CASE WHEN EXISTS (SELECT 1 FROM workspace_members m WHERE m.workspace_id = b.workspace_id AND m.user_id = b.assignee_id) THEN b.assignee_id ELSE c.new_owner END,
-						version = b.version + 1, updated_at = now()
-					FROM cand c WHERE b.id = c.id
-					RETURNING b.id::text, b.workspace_id::text, c.old_owner::text, c.old_assignee::text, b.owner_id::text, b.assignee_id::text,
-						b.name, b.direction, b.currency, b.amount_minor, b.version`, kind.table), scope, handOverBatch)
+		err := s.forWorkspaceBatches(ctx, kind.table, `visibility = 'shared'`, scope, func(ids []string, ms membership) (bool, error) {
+			for {
+				var handed []Handed
+				err := s.tx(ctx, func(tx pgx.Tx) error {
+					handed = nil
+					var err error
+					handed, err = s.handOver(ctx, tx, kind.table, kind.action, kind.bill, ids, ms)
+					return err
+				})
 				if err != nil {
-					return err
+					return true, err
 				}
-				type moved struct {
-					id, ws, oldOwner, oldAssignee, owner, assignee, name, direction, currency string
-					amount, version                                                           int64
+				out.Handed = append(out.Handed, handed...)
+				*kind.count += len(handed)
+				if len(handed) < handOverBatch {
+					return false, nil
 				}
-				var list []moved
-				for rows.Next() {
-					var m moved
-					if err := rows.Scan(&m.id, &m.ws, &m.oldOwner, &m.oldAssignee, &m.owner, &m.assignee, &m.name, &m.direction, &m.currency, &m.amount, &m.version); err != nil {
-						rows.Close()
-						return err
-					}
-					list = append(list, m)
-				}
-				rows.Close()
-				if err := rows.Err(); err != nil {
-					return err
-				}
-				for _, m := range list {
-					action := kind.action
-					if m.oldOwner == m.owner {
-						action = ActionBillUpdated // only the assignee was gone
-						if !kind.bill {
-							action = ActionTemplateUpdated
-						}
-					}
-					detail := map[string]any{"from": m.oldOwner, "to": m.owner, "assignee_from": m.oldAssignee, "assignee_to": m.assignee, "reason": ActionOwnerLeft}
-					bill, tmpl := "", ""
-					if kind.bill {
-						bill = m.id
-					} else {
-						tmpl = m.id
-					}
-					if err := audit(ctx, tx, m.ws, "", bill, tmpl, action, detail); err != nil {
-						return err
-					}
-				}
-				n = len(list)
-				for _, m := range list {
-					handed = append(handed, Handed{WorkspaceID: m.ws, ID: m.id, Bill: kind.bill, Owner: m.owner, Assignee: m.assignee, OldOwner: m.oldOwner, OldAssignee: m.oldAssignee,
-						Name: m.name, Direction: m.direction, Currency: m.currency, Amount: m.amount, Version: m.version})
-				}
-				return nil
-			})
-			if err != nil {
-				return out, err
 			}
-			out.Handed = append(out.Handed, handed...)
-			handed = nil
-			*kind.count += n
-			if n < handOverBatch {
-				break
-			}
+		})
+		if err != nil {
+			return out, err
 		}
 	}
 	// the personal templates of members who left are paused
 	var pausedWS []string
-	err := s.tx(ctx, func(tx pgx.Tx) error {
-		pausedWS = nil
-		rows, err := tx.Query(ctx, `UPDATE billing_templates t SET status = 'paused', version = version + 1, updated_at = now()
-			WHERE t.visibility = 'personal' AND t.status = 'active' AND ($1::uuid[] IS NULL OR t.workspace_id = ANY($1::uuid[]))
-			AND NOT EXISTS (SELECT 1 FROM workspace_members m WHERE m.workspace_id = t.workspace_id AND m.user_id = t.owner_id)
-			RETURNING t.id::text, t.workspace_id::text, t.owner_id::text`, scope)
-		if err != nil {
+	err := s.forWorkspaceBatches(ctx, "billing_templates", `visibility = 'personal' AND status = 'active'`, scope, func(ids []string, ms membership) (bool, error) {
+		var paused []pausedTemplate
+		err := s.tx(ctx, func(tx pgx.Tx) error {
+			var err error
+			paused, err = s.pauseDeparted(ctx, tx, ids, ms)
 			return err
-		}
-		type paused struct{ id, ws, owner string }
-		var list []paused
-		for rows.Next() {
-			var p paused
-			if err := rows.Scan(&p.id, &p.ws, &p.owner); err != nil {
-				rows.Close()
-				return err
-			}
-			list = append(list, p)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		for _, p := range list {
-			if err := audit(ctx, tx, p.ws, "", "", p.id, ActionTemplatePaused, map[string]any{"owner": p.owner, "reason": ActionOwnerLeft}); err != nil {
-				return err
-			}
-		}
-		out.PausedTemplates = len(list)
-		for _, p := range list {
+		})
+		for _, p := range paused {
 			pausedWS = append(pausedWS, p.ws)
 		}
-		return nil
+		out.PausedTemplates += len(paused)
+		return err != nil, err
 	})
 	if err != nil {
 		return out, err
@@ -501,4 +542,101 @@ func (s *Store) TransferDepartedOwners(ctx context.Context, scope []string) (Own
 		}
 	}
 	return out, nil
+}
+
+// handOver moves one batch (at most handOverBatch rows) of shared rows of the workspaces to the owner of their
+// workspace, in the transaction tx.
+func (s *Store) handOver(ctx context.Context, tx pgx.Tx, table, action string, bill bool, wsIDs []string, ms membership) ([]Handed, error) {
+	rows, err := tx.Query(ctx, fmt.Sprintf(`WITH members AS (SELECT ws, uid FROM unnest($3::uuid[], $4::uuid[]) AS m(ws, uid)),
+			owners AS (SELECT ws, uid FROM unnest($5::uuid[], $6::uuid[]) AS o(ws, uid)),
+			cand AS (
+				SELECT b.id, b.workspace_id, b.owner_id AS old_owner, b.assignee_id AS old_assignee,
+					CASE WHEN EXISTS (SELECT 1 FROM members m WHERE m.ws = b.workspace_id AND m.uid = b.owner_id) THEN b.owner_id ELSE wo.uid END AS new_owner
+				FROM %[1]s b JOIN owners wo ON wo.ws = b.workspace_id
+				WHERE b.visibility = 'shared' AND b.workspace_id = ANY($1::uuid[])
+					AND (NOT EXISTS (SELECT 1 FROM members m WHERE m.ws = b.workspace_id AND m.uid = b.owner_id)
+						OR NOT EXISTS (SELECT 1 FROM members m WHERE m.ws = b.workspace_id AND m.uid = b.assignee_id))
+				ORDER BY b.id LIMIT $2 FOR UPDATE OF b SKIP LOCKED)
+			UPDATE %[1]s b SET owner_id = c.new_owner,
+				assignee_id = CASE WHEN EXISTS (SELECT 1 FROM members m WHERE m.ws = b.workspace_id AND m.uid = b.assignee_id) THEN b.assignee_id ELSE c.new_owner END,
+				version = b.version + 1, updated_at = now()
+			FROM cand c WHERE b.id = c.id
+			RETURNING b.id::text, b.workspace_id::text, c.old_owner::text, c.old_assignee::text, b.owner_id::text, b.assignee_id::text,
+				b.name, b.direction, b.currency, b.amount_minor, b.version`, table), wsIDs, handOverBatch, ms.wsIDs, ms.userIDs, ms.ownerWS, ms.ownerIDs)
+	if err != nil {
+		return nil, err
+	}
+	type moved struct {
+		id, ws, oldOwner, oldAssignee, owner, assignee, name, direction, currency string
+		amount, version                                                           int64
+	}
+	var list []moved
+	for rows.Next() {
+		var m moved
+		if err := rows.Scan(&m.id, &m.ws, &m.oldOwner, &m.oldAssignee, &m.owner, &m.assignee, &m.name, &m.direction, &m.currency, &m.amount, &m.version); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		list = append(list, m)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var handed []Handed
+	for _, m := range list {
+		act := action
+		if m.oldOwner == m.owner {
+			act = ActionBillUpdated // only the assignee was gone
+			if !bill {
+				act = ActionTemplateUpdated
+			}
+		}
+		detail := map[string]any{"from": m.oldOwner, "to": m.owner, "assignee_from": m.oldAssignee, "assignee_to": m.assignee, "reason": ActionOwnerLeft}
+		billID, tmpl := "", ""
+		if bill {
+			billID = m.id
+		} else {
+			tmpl = m.id
+		}
+		if err := audit(ctx, tx, m.ws, "", billID, tmpl, act, detail); err != nil {
+			return nil, err
+		}
+		handed = append(handed, Handed{WorkspaceID: m.ws, ID: m.id, Bill: bill, Owner: m.owner, Assignee: m.assignee, OldOwner: m.oldOwner, OldAssignee: m.oldAssignee,
+			Name: m.name, Direction: m.direction, Currency: m.currency, Amount: m.amount, Version: m.version})
+	}
+	return handed, nil
+}
+
+type pausedTemplate struct{ id, ws, owner string }
+
+// pauseDeparted pauses the active personal templates of the workspaces whose owner is not a member any more.
+func (s *Store) pauseDeparted(ctx context.Context, tx pgx.Tx, wsIDs []string, ms membership) ([]pausedTemplate, error) {
+	rows, err := tx.Query(ctx, `WITH members AS (SELECT ws, uid FROM unnest($2::uuid[], $3::uuid[]) AS m(ws, uid))
+		UPDATE billing_templates t SET status = 'paused', version = version + 1, updated_at = now()
+		WHERE t.visibility = 'personal' AND t.status = 'active' AND t.workspace_id = ANY($1::uuid[])
+		AND NOT EXISTS (SELECT 1 FROM members m WHERE m.ws = t.workspace_id AND m.uid = t.owner_id)
+		RETURNING t.id::text, t.workspace_id::text, t.owner_id::text`, wsIDs, ms.wsIDs, ms.userIDs)
+	if err != nil {
+		return nil, err
+	}
+	var list []pausedTemplate
+	for rows.Next() {
+		var p pausedTemplate
+		if err := rows.Scan(&p.id, &p.ws, &p.owner); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		list = append(list, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, p := range list {
+		if err := audit(ctx, tx, p.ws, "", "", p.id, ActionTemplatePaused, map[string]any{"owner": p.owner, "reason": ActionOwnerLeft}); err != nil {
+			return nil, err
+		}
+	}
+	return list, nil
 }

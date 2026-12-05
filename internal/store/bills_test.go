@@ -380,7 +380,7 @@ func TestCountOwnedBills(t *testing.T) {
 	}
 }
 
-func TestSettingsSeedFromFinance(t *testing.T) {
+func TestSettings(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 	got, err := e.st.GetSettings(ctx, e.owner, &billingv1.GetSettingsRequest{WorkspaceId: e.ws})
@@ -388,16 +388,13 @@ func TestSettingsSeedFromFinance(t *testing.T) {
 	if got.Settings.Timezone != DefaultTimezone {
 		t.Errorf("default %q", got.Settings.Timezone)
 	}
-	// a workspace with a Finance time zone starts from it
+	// a second workspace starts from the default too (billing does not read the time zone of Finance)
 	ws2 := e.family(e.owner.UserID)
-	if _, err := e.pool.Exec(ctx, `INSERT INTO finance_settings (workspace_id, timezone) VALUES ($1, 'Asia/Tokyo')`, ws2); err != nil {
-		t.Skipf("finance_settings has no timezone: %v", err)
-	}
 	a2 := Actor{WorkspaceID: ws2, UserID: e.owner.UserID, Role: "owner", Kind: "family"}
 	got, err = e.st.GetSettings(ctx, a2, &billingv1.GetSettingsRequest{WorkspaceId: ws2})
 	e.ok(err)
-	if got.Settings.Timezone != "Asia/Tokyo" {
-		t.Errorf("seeded %q, want Asia/Tokyo", got.Settings.Timezone)
+	if got.Settings.Timezone != DefaultTimezone {
+		t.Errorf("seeded %q, want %s", got.Settings.Timezone, DefaultTimezone)
 	}
 	_, err = e.st.UpdateSettings(ctx, a2, &billingv1.UpdateSettingsRequest{WorkspaceId: ws2, Timezone: "Mars/Olympus"})
 	e.wantReason(err, ReasonInvalidTimezone, "unknown zone")

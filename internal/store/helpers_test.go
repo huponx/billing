@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -10,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/huponx/gocommon/apperror"
 	"github.com/huponx/gocommon/financeclient"
+	"github.com/huponx/gocommon/identityclient"
 	"github.com/huponx/gocommon/workspaceclient"
 	billingv1 "github.com/huponx/protogen/go/billing/v1"
 	financev1 "github.com/huponx/protogen/go/finance/v1"
@@ -18,15 +18,19 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// These tests need a database migrated to V74 or later: BILLING_TEST_POSTGRES_URL. They create their own users and
-// workspaces and delete everything they made. Finance is the fake of gocommon/financeclient.
+// These tests need a database migrated to V74 or later: BILLING_TEST_POSTGRES_URL. They make up their own users and
+// workspaces (ids only: the workspace service is the FakeDirectory of gocommon/workspaceclient, identity the Fake of
+// gocommon/identityclient, Finance the fake of gocommon/financeclient) and delete the billing rows of every workspace
+// they made.
 
 type tenv struct {
 	t    *testing.T
 	pool *pgxpool.Pool
 	st   *Store
 	fin  *financeclient.Fake
-	pfx  string
+	dir  *workspaceclient.FakeDirectory
+	ids  *identityclient.Fake
+	wss  []string // every workspace made, for the cleanup
 	now  time.Time
 	// the workspace: a family with an owner, an admin and a member
 	ws     string
@@ -55,10 +59,12 @@ func newEnv(t *testing.T) *tenv {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	e := &tenv{t: t, pool: pool, fin: financeclient.NewFake(), pfx: fmt.Sprintf("bil%d", time.Now().UnixNano()), now: time.Date(2026, 11, 15, 5, 0, 0, 0, time.UTC), cats: map[string]string{}}
+	e := &tenv{t: t, pool: pool, fin: financeclient.NewFake(), dir: workspaceclient.NewFakeDirectory(), ids: identityclient.NewFake(), now: time.Date(2026, 11, 15, 5, 0, 0, 0, time.UTC), cats: map[string]string{}}
 	e.st = NewFromPool(pool)
 	e.st.SetClock(func() time.Time { return e.now })
 	e.st.SetFinance(e.fin)
+	e.st.SetDirectory(e.dir)
+	e.st.SetUsers(e.ids)
 	t.Cleanup(e.cleanup)
 	ownerID := e.user("owner")
 	e.ws = e.family(ownerID)
@@ -71,19 +77,8 @@ func newEnv(t *testing.T) *tenv {
 }
 
 func (e *tenv) cleanup() {
-	ctx := context.Background()
-	wsq := `SELECT id FROM workspace_workspaces WHERE created_by IN (SELECT id FROM identity_users WHERE email LIKE $1)`
-	for _, q := range []string{
-		`DELETE FROM billing_adjustments WHERE workspace_id IN (` + wsq + `)`,
-		`DELETE FROM billing_payments WHERE workspace_id IN (` + wsq + `)`,
-		`DELETE FROM billing_payment_operations WHERE workspace_id IN (` + wsq + `)`,
-		`DELETE FROM billing_bills WHERE workspace_id IN (` + wsq + `)`,
-		`DELETE FROM billing_templates WHERE workspace_id IN (` + wsq + `)`,
-		`DELETE FROM finance_settings WHERE workspace_id IN (` + wsq + `)`,
-		`DELETE FROM workspace_workspaces WHERE created_by IN (SELECT id FROM identity_users WHERE email LIKE $1)`,
-		`DELETE FROM identity_users WHERE email LIKE $1`,
-	} {
-		if _, err := e.pool.Exec(ctx, q, e.pfx+"%"); err != nil {
+	for _, ws := range e.wss {
+		if err := e.st.DeleteWorkspace(context.Background(), ws); err != nil {
 			e.t.Logf("cleanup: %v", err)
 		}
 	}
@@ -91,32 +86,24 @@ func (e *tenv) cleanup() {
 
 func (e *tenv) user(name string) string {
 	e.t.Helper()
-	var id string
-	if err := e.pool.QueryRow(context.Background(), `INSERT INTO identity_users (email, name) VALUES ($1, $2) RETURNING id::text`,
-		e.pfx+"-"+name+"@example.test", name).Scan(&id); err != nil {
-		e.t.Fatal(err)
-	}
+	id := uuid.NewString()
+	e.ids.Set(identityclient.User{ID: id, Name: name, Email: name + "@example.test"})
 	return id
 }
 
 func (e *tenv) family(owner string) string {
 	e.t.Helper()
-	var id string
-	if err := e.pool.QueryRow(context.Background(), `INSERT INTO workspace_workspaces (kind, name, created_by) VALUES ('family', 'Home', $1) RETURNING id::text`, owner).Scan(&id); err != nil {
-		e.t.Fatal(err)
-	}
-	if _, err := e.pool.Exec(context.Background(), `INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'owner')`, id, owner); err != nil {
-		e.t.Fatal(err)
-	}
+	id := uuid.NewString()
+	e.dir.AddWorkspace(id, workspaceclient.Family, "Home")
+	e.dir.SetMember(id, owner, workspaceclient.Owner)
+	e.wss = append(e.wss, id)
 	return id
 }
 
 func (e *tenv) join(name string, role workspaceclient.Role) Actor {
 	e.t.Helper()
 	id := e.user(name)
-	if _, err := e.pool.Exec(context.Background(), `INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, $3)`, e.ws, id, string(role)); err != nil {
-		e.t.Fatal(err)
-	}
+	e.dir.SetMember(e.ws, id, role)
 	return Actor{WorkspaceID: e.ws, UserID: id, Role: role, Kind: workspaceclient.Family}
 }
 

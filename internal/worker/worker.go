@@ -20,6 +20,7 @@ import (
 	"github.com/huponx/billing/internal/notify"
 	"github.com/huponx/billing/internal/store"
 	"github.com/huponx/gocommon/financeclient"
+	"github.com/huponx/gocommon/identityclient"
 	"github.com/huponx/gocommon/integrationclient"
 	"github.com/huponx/gocommon/notifyclient"
 	"github.com/huponx/gocommon/realtime"
@@ -39,6 +40,10 @@ type Config struct {
 	IntegrationPollEvery      time.Duration
 	IntegrationReconcileEvery time.Duration
 	KeyPurgeEvery             time.Duration
+	// UserPurgeEvery is how often the data of deleted accounts is purged.
+	UserPurgeEvery time.Duration
+	// OrphanSweepEvery is how often the data of workspaces that no longer exist is removed (0: never).
+	OrphanSweepEvery time.Duration
 	// AuditRetention is how long the activity trail is kept (0 keeps it for ever).
 	AuditRetention time.Duration
 	// WebOrigin is what the links of the notifications start with.
@@ -55,9 +60,11 @@ type Deps struct {
 	Integration integrationclient.Integration
 	Courier     *notifyclient.Client
 	Notifier    *notify.Notifier
-	Bus         *realtime.Bus
-	Log         *zap.Logger
-	Config      Config
+	// Purger is identity as seen by the cleanup of deleted accounts (nil: no cleanup).
+	Purger identityclient.Purger
+	Bus    *realtime.Bus
+	Log    *zap.Logger
+	Config Config
 }
 
 // Sender is what the notifier needs of courier (*notifyclient.Client satisfies it).
@@ -91,6 +98,7 @@ type Worker struct {
 	st     *store.Store
 	fin    financeclient.Finance
 	integ  integrationclient.Integration
+	purger identityclient.Purger
 	send   Sender
 	notif  *notify.Notifier
 	bus    *realtime.Bus
@@ -120,7 +128,7 @@ func New(deps Deps, opts ...Option) (*Worker, error) {
 	if log == nil {
 		log = zap.NewNop()
 	}
-	w := &Worker{st: deps.Store, fin: deps.Finance, notif: deps.Notifier, bus: deps.Bus, log: log, cfg: deps.Config, fails: map[int64]int{}, ifails: map[int64]int{}, integ: deps.Integration, now: deps.Store.Now}
+	w := &Worker{st: deps.Store, fin: deps.Finance, notif: deps.Notifier, bus: deps.Bus, log: log, cfg: deps.Config, fails: map[int64]int{}, ifails: map[int64]int{}, integ: deps.Integration, purger: deps.Purger, now: deps.Store.Now}
 	if deps.Courier != nil {
 		w.send = deps.Courier
 	}
@@ -147,6 +155,7 @@ func New(deps Deps, opts ...Option) (*Worker, error) {
 	def(&w.cfg.IntegrationPollEvery, 30*time.Second)
 	def(&w.cfg.IntegrationReconcileEvery, 24*time.Hour)
 	def(&w.cfg.KeyPurgeEvery, time.Hour)
+	def(&w.cfg.UserPurgeEvery, 10*time.Minute)
 	return w, nil
 }
 
@@ -187,6 +196,18 @@ func (w *Worker) Start(ctx context.Context) {
 	}
 	loop("operations", OperationsEvery, w.Operations, false)
 	loop("purge", w.cfg.KeyPurgeEvery, w.Purge, false)
+	if w.cfg.OrphanSweepEvery > 0 {
+		if w.st.HasDirectory() {
+			loop("orphan_sweep", w.cfg.OrphanSweepEvery, w.SweepOrphans, false)
+		} else {
+			w.log.Warn("no workspace directory: the data of deleted workspaces is not swept")
+		}
+	}
+	if w.purger != nil {
+		loop("purge_users", w.cfg.UserPurgeEvery, w.PurgeUsers, false)
+	} else {
+		w.log.Warn("no identity client: the data of deleted accounts is not purged")
+	}
 }
 
 // logged adds the timing and the outcome of a run to the log.
@@ -678,4 +699,19 @@ func (w *Worker) detectOrphans(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// ---- 7. data of workspaces that no longer exist ----
+
+// SweepOrphans removes what billing still holds for workspaces the workspace service does not know any more (a page
+// that was open when its workspace was deleted, a delete that stopped half way). Without a workspace directory it does
+// nothing. Safe on several replicas (idempotent deletes).
+func (w *Worker) SweepOrphans(ctx context.Context) error {
+	res, err := w.st.SweepOrphans(ctx, w.scope)
+	if len(res.Removed) > 0 {
+		w.log.Warn("data of deleted workspaces removed", zap.Int("checked", res.Checked), zap.Strings("workspaces", res.Removed))
+	} else if err == nil {
+		w.log.Info("orphan sweep done", zap.Int("checked", res.Checked), zap.Int("removed", 0))
+	}
+	return err
 }

@@ -5,8 +5,11 @@ import (
 	"errors"
 	"time"
 
+	"github.com/huponx/gocommon/identityclient"
 	billingv1 "github.com/huponx/protogen/go/billing/v1"
 	"github.com/jackc/pgx/v5"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // This file is what the notifier (internal/notify) asks of the database: the switches of the workspace and the facts a
@@ -40,18 +43,24 @@ type BillNotice struct {
 // BillNotice reads the facts for a notification about a bill; paymentID may be empty.
 func (s *Store) BillNotice(ctx context.Context, billID, paymentID string) (BillNotice, error) {
 	var n BillNotice
-	err := s.pool.QueryRow(ctx, `SELECT b.workspace_id::text, COALESCE(NULLIF(w.name, ''), 'Bill'), b.id::text, b.name, b.direction, b.currency, b.visibility,
+	err := s.pool.QueryRow(ctx, `SELECT b.workspace_id::text, b.id::text, b.name, b.direction, b.currency, b.visibility,
 			b.owner_id::text, b.assignee_id::text,
 			COALESCE(p.amount_minor, o.amount_minor, 0), COALESCE(o.created_by::text, p.created_by::text, '')
-		FROM billing_bills b JOIN workspace_workspaces w ON w.id = b.workspace_id
+		FROM billing_bills b
 		LEFT JOIN billing_payments p ON p.id = NULLIF($2, '')::uuid AND p.bill_id = b.id
 		LEFT JOIN billing_payment_operations o ON o.payment_id = NULLIF($2, '')::uuid AND o.bill_id = b.id
 		WHERE b.id = $1::uuid`, billID, paymentID).
-		Scan(&n.WorkspaceID, &n.WorkspaceName, &n.BillID, &n.Name, &n.Direction, &n.Currency, &n.Visibility, &n.OwnerID, &n.AssigneeID, &n.PaymentAmount, &n.CreatedBy)
+		Scan(&n.WorkspaceID, &n.BillID, &n.Name, &n.Direction, &n.Currency, &n.Visibility, &n.OwnerID, &n.AssigneeID, &n.PaymentAmount, &n.CreatedBy)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return n, notFoundR(ReasonBillNotFound, "bill not found")
 	}
-	return n, wrapDB(err)
+	if err != nil {
+		return n, wrapDB(err)
+	}
+	if n.WorkspaceName, err = s.WorkspaceName(ctx, n.WorkspaceID); err != nil {
+		return n, err
+	}
+	return n, nil
 }
 
 // Members keeps the users of the list who are members of the workspace, in the order given and without repeats.
@@ -63,7 +72,7 @@ func (s *Store) Members(ctx context.Context, workspaceID string, userIDs ...stri
 			continue
 		}
 		seen[id] = true
-		ok, err := isMember(ctx, s.pool, workspaceID, id)
+		ok, err := s.isMember(ctx, workspaceID, id)
 		if err != nil {
 			return nil, err
 		}
@@ -74,24 +83,39 @@ func (s *Store) Members(ctx context.Context, workspaceID string, userIDs ...stri
 	return out, nil
 }
 
-// WorkspaceName is the name shown in a notification ("Bill" for a workspace without one).
+// WorkspaceName is the name shown in a notification ("Bill" for a workspace without one or an unknown one), read from
+// the workspace service.
 func (s *Store) WorkspaceName(ctx context.Context, workspaceID string) (string, error) {
-	var name string
-	err := s.pool.QueryRow(ctx, `SELECT COALESCE(NULLIF(name, ''), 'Bill') FROM workspace_workspaces WHERE id = $1::uuid`, workspaceID).Scan(&name)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if s.dir == nil {
+		return "", errors.New("billing store: the workspace directory is not set")
+	}
+	i, err := s.dir.Info(ctx, workspaceID)
+	if status.Code(err) == codes.NotFound {
 		return "Bill", nil
 	}
-	return name, wrapDB(err)
+	if err != nil {
+		return "", err
+	}
+	return workspaceLabel(i.Name), nil
 }
 
-// UserName is the display name of a user of identity ("" when unknown).
+func workspaceLabel(name string) string {
+	if name == "" {
+		return "Bill"
+	}
+	return name
+}
+
+// UserName is the display name of a user of identity ("" when unknown or when no identity client is set).
 func (s *Store) UserName(ctx context.Context, userID string) (string, error) {
-	var n string
-	err := s.pool.QueryRow(ctx, `SELECT name FROM identity_users WHERE id = $1::uuid`, userID).Scan(&n)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if s.users == nil || userID == "" {
 		return "", nil
 	}
-	return n, wrapDB(err)
+	u, ok, err := identityclient.One(ctx, s.users, userID)
+	if err != nil || !ok {
+		return "", err
+	}
+	return u.Name, nil
 }
 
 // PurgeAudit deletes the rows of the activity trail older than olderThan, a batch at a time so the table is not locked
