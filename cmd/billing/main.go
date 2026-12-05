@@ -10,10 +10,12 @@ import (
 	"time"
 
 	"github.com/huponx/billing/internal/appconfig"
+	"github.com/huponx/billing/internal/audit"
 	"github.com/huponx/billing/internal/notify"
 	"github.com/huponx/billing/internal/service"
 	"github.com/huponx/billing/internal/store"
 	"github.com/huponx/billing/internal/worker"
+	"github.com/huponx/gocommon/auditclient"
 	"github.com/huponx/gocommon/config"
 	"github.com/huponx/gocommon/financeclient"
 	"github.com/huponx/gocommon/grpcclient"
@@ -145,7 +147,21 @@ func main() {
 		svcOpts = append(svcOpts, service.WithNotifier(notifier))
 	}
 
+	// Audit: every call is seen after authentication and before the check of permissions, so a refused call is
+	// recorded too.
+	auditEm, closeAudit, err := auditclient.Connect(ctx, auditclient.ConnectConfig{
+		Addr: cfg.AuditAddr, Audience: cfg.AuditAudience, Insecure: cfg.AuditInsecure, TLS: cfg.ClientTLS(),
+		Tokens: exch, Client: auditclient.Config{Service: "billing", Registerer: reg}, Logger: log, Pool: st.Pool(),
+	})
+	if err != nil {
+		log.Fatal("audit client", zap.Error(err))
+	}
+	defer closeAudit()
+	if cfg.AuditAddr == "" {
+		log.Warn("AUDIT_ADDR is not set: the actions of the billing API are not recorded in the audit log")
+	}
 	grpcOpts := []grpcserver.Option{
+		grpcserver.WithAfterAuthUnary(auditclient.Interceptor{Rules: audit.Rules, Emitter: auditEm}.Unary()),
 		grpcserver.WithLogger(log),
 		grpcserver.WithMetrics(rpc),
 		grpcserver.WithReflection(cfg.IsLocal()),

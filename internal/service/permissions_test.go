@@ -30,6 +30,8 @@ func TestPermissionsOfTheMethods(t *testing.T) {
 		"ResumeTemplate": "billing:template:write", "EndTemplate": "billing:template:write", "TransferTemplateOwner": "billing:template:write",
 		// asked by the workspace service as itself (the role billing_member_reader), never by a user
 		"CountOwnedBills": "billing:member:read",
+		// the workspace service as itself (the role billing_workspace_resetter), for a personal workspace that starts again
+		"ResetWorkspaceData": "billing:workspace:reset",
 	}
 	if len(cases) != len(billingv1.BillingService_ServiceDesc.Methods) {
 		t.Errorf("the table lists %d methods of %d", len(cases), len(billingv1.BillingService_ServiceDesc.Methods))

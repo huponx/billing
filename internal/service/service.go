@@ -6,6 +6,7 @@ package service
 import (
 	"context"
 
+	"github.com/google/uuid"
 	"github.com/huponx/billing/internal/live"
 	"github.com/huponx/billing/internal/notify"
 	"github.com/huponx/billing/internal/store"
@@ -173,6 +174,22 @@ func (s *Service) CountOwnedBills(ctx context.Context, req *billingv1.CountOwned
 		return nil, apperror.InvalidArgument("workspace_id and user_id are required").WithReason(store.ReasonInvalidField, "field", "workspace_id", "rule", "required")
 	}
 	return s.st.CountOwnedBills(ctx, req.GetWorkspaceId(), req.GetUserId())
+}
+
+// ResetWorkspaceData is called by the workspace service as itself (the role billing_workspace_resetter), outside any
+// workspace: the workspace service has checked that the caller owns a personal workspace, and the permission
+// billing:workspace:reset is the guard. Idempotent.
+func (s *Service) ResetWorkspaceData(ctx context.Context, req *billingv1.ResetWorkspaceDataRequest) (*billingv1.ResetWorkspaceDataResponse, error) {
+	id := req.GetWorkspaceId()
+	if _, err := uuid.Parse(id); err != nil {
+		return nil, apperror.InvalidArgument("workspace_id must be a uuid").WithReason(store.ReasonInvalidField, "field", "workspace_id", "rule", "uuid")
+	}
+	if err := s.st.ResetWorkspace(ctx, id); err != nil {
+		return nil, err
+	}
+	s.publish(ctx, id, EntityBills)
+	s.publish(ctx, id, EntityTemplates)
+	return &billingv1.ResetWorkspaceDataResponse{}, nil
 }
 
 // ---- payments ----
