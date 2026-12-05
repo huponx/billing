@@ -20,6 +20,7 @@ import (
 	"github.com/huponx/gocommon/financeclient"
 	"github.com/huponx/gocommon/grpcclient"
 	"github.com/huponx/gocommon/grpcserver"
+	"github.com/huponx/gocommon/identityclient"
 	"github.com/huponx/gocommon/integrationclient"
 	"github.com/huponx/gocommon/jwtx"
 	"github.com/huponx/gocommon/logging"
@@ -99,6 +100,17 @@ func main() {
 	}
 	defer wsConn.Close()
 	members := workspaceclient.New(wsConn, workspaceclient.WithTTL(cfg.MembershipTTL))
+
+	// workspace as the service itself (role workspace_directory_reader): the name and the members of a workspace for
+	// the notifications and the hand-over of what a member who left owned; billing never reads the workspace tables
+	wsDir, err := grpcclient.Dial(ctx, cfg.WorkspaceAddr, append(clientTLS(cfg, cfg.WorkspaceInsecure),
+		grpcclient.WithLogger(log), grpcclient.WithMetrics(rpc), grpcclient.WithInsecure(cfg.WorkspaceInsecure),
+		grpcclient.WithServiceToken(exch, cfg.WorkspaceAudience))...)
+	if err != nil {
+		log.Fatal("workspace directory client", zap.Error(err))
+	}
+	defer wsDir.Close()
+	st.SetDirectory(workspaceclient.NewDirectoryClient(wsDir, cfg.MembershipTTL))
 
 	// finance: the accounts, the categories and the transactions of the payments are called as the user (the exchanged
 	// token), the events and the reconciliation as the service (its own token, role finance_event_reader)
@@ -195,6 +207,7 @@ func main() {
 	}
 
 	var registrar permsync.Registrar
+	var purger identityclient.Purger
 	if cfg.IdentityAddr != "" {
 		// the permissions of this service: identity, called as the service itself
 		regConn, err := grpcclient.Dial(ctx, cfg.IdentityAddr, append(clientTLS(cfg, cfg.IdentityInsecure),
@@ -205,6 +218,9 @@ func main() {
 		}
 		defer regConn.Close()
 		registrar = identityv1.NewIdentityServiceClient(regConn)
+		// the same connection: names of users (role user_directory) and the deleted accounts (role identity_user_purger)
+		st.SetUsers(identityclient.New(regConn, cfg.MembershipTTL))
+		purger = identityclient.NewPurgeClient(regConn)
 	}
 
 	lis, err := net.Listen("tcp", cfg.Addr())
@@ -222,11 +238,11 @@ func main() {
 	// the idempotency keys) live in internal/worker; main only hands them what they need and starts them.
 	if cfg.WorkerEnabled {
 		worker.Start(ctx, worker.Deps{
-			Store: st, Finance: fin, Integration: integ, Notifier: notifier, Bus: bus, Log: log,
+			Store: st, Finance: fin, Integration: integ, Notifier: notifier, Purger: purger, Bus: bus, Log: log,
 			Config: worker.Config{
 				GenerateEvery: cfg.GenerateEvery, NotifyEvery: cfg.NotifyEvery, FinancePollEvery: cfg.FinancePollEvery,
 				ReconcileEvery: cfg.ReconcileEvery, IntegrationPollEvery: cfg.IntegrationPollEvery,
-				IntegrationReconcileEvery: cfg.IntegrationReconcileEvery, KeyPurgeEvery: cfg.KeyPurgeEvery, AuditRetention: cfg.AuditRetention, WebOrigin: cfg.WebOrigin,
+				IntegrationReconcileEvery: cfg.IntegrationReconcileEvery, KeyPurgeEvery: cfg.KeyPurgeEvery, UserPurgeEvery: cfg.UserPurgeEvery, OrphanSweepEvery: cfg.OrphanSweepEvery, AuditRetention: cfg.AuditRetention, WebOrigin: cfg.WebOrigin,
 			},
 		})
 	} else {

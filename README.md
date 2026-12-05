@@ -61,7 +61,33 @@ the cursor in the same transaction (`billing_integration_cursor`). Rules:
 | `BILLING_INTEGRATION_AUDIENCE` | `integration` | audience of the service token |
 | `BILLING_INTEGRATION_POLL_EVERY` | `30s` | poll interval (at least 1s) |
 | `BILLING_INTEGRATION_RECONCILE_EVERY` | `24h` | how often the cursor is checked against the log |
+| `BILLING_USER_PURGE_EVERY` | `10m` | how often the data of deleted accounts is purged (needs `BILLING_IDENTITY_ADDR`); a deleted user is marked purged in identity after that. At least `1m`. |
+| `BILLING_ORPHAN_SWEEP_EVERY` | `6h` | how often billing removes the rows of workspaces the workspace service no longer knows (a delete that stopped half way, a stale page after a delete; no foreign key does it any more). A workspace counts as gone only when it is missing from a batch lookup and an uncached lookup says NOT_FOUND; a workspace-service error removes nothing; at most 20 workspaces per run. `0` turns it off, otherwise at least `10m`. First run after one interval. |
 | `BILLING_AUDIT_RETENTION` | `8760h` | how long the activity trail is kept; `0` keeps it for ever (the orphan-transaction rows are never purged) |
+
+## Data ownership
+
+billing owns the `billing_*` tables and reads **no table of another service**: no `workspace_*`, `identity_*` or `finance_*`
+SQL, no foreign key to them (V93 dropped them; the `workspace_id` and user columns are plain uuids). What it needs from them it
+asks by RPC, with its own service token:
+
+| Need | Call | Role |
+|---|---|---|
+| is X a member of W (an assignee, a new owner) | workspace `IsWorkspaceMember` | `workspace_directory_reader` |
+| members and name of a workspace (due bills, hand-over of what a member who left owned, notifications) | workspace `BatchGetWorkspaces` / `GetWorkspaceInfo`, at most 500 workspaces a call | `workspace_directory_reader` |
+| the name of a user (notifications) | identity `GetUsers` (cached, `BILLING_MEMBERSHIP_TTL`) | `user_directory` |
+| deleted accounts | identity `ListDeletedUsers` / `MarkUserPurged` | `identity_user_purger` |
+
+The statements of the owner hand-over get the members as `uuid[]` parameters (`unnest($3::uuid[], $4::uuid[])`), a batch of 100
+workspaces at a time. A workspace the directory does not know is left alone. The time zone of a new workspace is the default
+(`Asia/Ho_Chi_Minh`), not the Finance one.
+
+**Deleting.** There is no cascade. `ResetWorkspaceData` (called by the workspace service as `billing_workspace_resetter`)
+deletes every `billing_*` row of the workspace; with `remove = true` (the workspace is being deleted) it also deletes the
+settings row. A deleted account is cleaned by the worker job `purge_users` (service name `billing` in
+`IDENTITY_PURGE_SERVICES`): the idempotency keys of the user are deleted, the user is removed from the audit trail
+(`actor_id` NULL), and bills, templates, payments, operations and adjustments keep their `owner_id`/`assignee_id`/`created_by`
+as history (ids only). Then billing marks the user purged in identity.
 
 ## The rules
 
@@ -74,7 +100,7 @@ the cursor in the same transaction (`billing_integration_cursor`). Rules:
 - **Status** is derived, never stored (`internal/status`: one pure function, with the SQL twins of the list tabs and a test that
   compares them): `skipped`/`cancelled` come from the stored `lifecycle`; otherwise `settled`, `partially_paid`, `overdue`,
   `due_today`, `upcoming` by the amounts and the due date in the time zone of the workspace (default `Asia/Ho_Chi_Minh`,
-  seeded from the Finance settings on the first read).
+  stored on the first read; billing no longer reads the Finance settings).
 - **Adjustments** (`AdjustBill`) change the obligation, never the money: they are immutable rows, the server computes the new
   amount (`discount_fixed`, `discount_percent` half-up on the current obligation, `actual_billed`, `surcharge`, `waiver`,
   `correction`), `new >= paid + reserved`, only a waiver reaches zero, `expected_version` is checked and the idempotency key
@@ -269,16 +295,17 @@ Commands use the [GitHub CLI](https://cli.github.com) (`gh auth login` first, wi
 
    Or in the UI: Settings > Rules > Rulesets > New ruleset > Import a ruleset. To change one later: `gh api repos/$REPO/rulesets/<id> --method PUT --input main-ruleset.json`.
 
-8. **Database**: run the migrations of `db-migration` up to `V75` *before* the first deployment: `V74` (billing: the `billing_*` tables, the permissions of the `member` role, the role `billing_member_reader`) and `V75` (finance: `finance_transaction_sources`, `finance_transaction_events` and the role `finance_event_reader`; **deploy finance with `V75` before billing**: billing follows the events of Finance). billing also reads `workspace_members`, `workspace_workspaces` (`V53`) and `finance_settings` (the first time zone of a workspace). The database user is the one of identity (`postgres-data-rw-credentials`); no new Secret is needed. Every later release that adds a `V*.sql` needs it applied first.
+8. **Database**: run the migrations of `db-migration` up to `V75` *before* the first deployment: `V74` (billing: the `billing_*` tables, the permissions of the `member` role, the role `billing_member_reader`) and `V75` (finance: `finance_transaction_sources`, `finance_transaction_events` and the role `finance_event_reader`; **deploy finance with `V75` before billing**: billing follows the events of Finance). billing reads no table of another service (see *Data ownership*). The database user is the one of identity (`postgres-data-rw-credentials`); no new Secret is needed. Every later release that adds a `V*.sql` needs it applied first.
 
 9. **Identity: the client, the policies and the permissions.**
-   - The OAuth client `billing` (confidential, resource `billing`, roles `service_registrar` and `finance_event_reader`, grants `client_credentials` and `urn:ietf:params:oauth:grant-type:token-exchange`) and the exchange policies are in the `SETUP_CONFIG` of `mm-deploy` `applications/<env>/identity.yaml`. The setup Job only adds policies: switch `setup.enabled` on for one sync, then off again.
+   - The OAuth client `billing` (confidential, resource `billing`, roles `service_registrar`, `finance_event_reader`, `workspace_directory_reader` (members and names of workspaces), `user_directory` (names of users) and `identity_user_purger` (cleanup of deleted accounts), grants `client_credentials` and `urn:ietf:params:oauth:grant-type:token-exchange`) and the exchange policies are in the `SETUP_CONFIG` of `mm-deploy` `applications/<env>/identity.yaml`. The setup Job only adds policies: switch `setup.enabled` on for one sync, then off again.
 
      ```json
      {"client":"gatekeeper","audience":"billing","max_depth":1}
      {"client":"billing","audience":"workspace","max_depth":2}
      {"client":"billing","audience":"finance","max_depth":2}
      {"client":"billing","audience":"identity","max_depth":1}
+     {"client":"billing","audience":"workspace","max_depth":2}   (same policy: also used with the service token for the directory)
      {"client":"workspace","audience":"billing","max_depth":1}
      ```
 
@@ -317,16 +344,16 @@ Commands use the [GitHub CLI](https://cli.github.com) (`gh auth login` first, wi
 
 ## Layout
 
-- `cmd/billing` - wiring (JWT auth, permission sync, workspace and Finance clients with token exchange, the worker hook).
+- `cmd/billing` - wiring (JWT auth, permission sync, workspace and Finance clients with token exchange, the directory and identity clients with the service token, the worker hook).
 - `internal/store` - all SQL and rules (bills, payments, adjustments, templates, Finance state, reports).
 - `internal/status` - the derived status and the tabs.
 - `internal/service` - the gRPC implementation, `Permissions`, `Reasons`.
-- `internal/worker` - the background loops (generation, notifications, Finance poll and reconciliation, owner-left transfer).
+- `internal/worker` - the background loops (generation, notifications, Finance poll and reconciliation, owner-left transfer, purge of deleted accounts).
 - `internal/notify` - the notifier (switches, claim, courier) the service and the worker share.
 - `internal/live` - the realtime message and topic the service and the worker publish.
 
 ## Tests
 
-`BILLING_TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:5432/app?sslmode=disable go test -race ./...` (needs V74 and
-V75; the database tests create their own users and workspaces and delete them; `BILLING_TEST_REDIS_URL` enables the realtime
+`BILLING_TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:5432/billing?sslmode=disable go test -race ./...` (the tests make up users and workspaces as ids and use `workspaceclient.FakeDirectory`, `identityclient.Fake` and the fake Finance, so they need only the `billing_*` tables: V74 and
+V75; the database tests delete the billing rows of the workspaces they made; `BILLING_TEST_REDIS_URL` enables the realtime
 test). Finance is `gocommon/financeclient.Fake` (slow, failing, lost-answer and restored transactions).

@@ -216,7 +216,7 @@ func (s *Store) importInvoice(ctx context.Context, tx pgx.Tx, inv Invoice) (Impo
 	res := ImportResult{WorkspaceID: inv.WorkspaceID}
 	assignee := inv.AssigneeID
 	if assignee != inv.OwnerID {
-		if ok, err := isMember(ctx, tx, inv.WorkspaceID, assignee); err != nil {
+		if ok, err := s.isMember(ctx, inv.WorkspaceID, assignee); err != nil {
 			return res, err
 		} else if !ok {
 			assignee = inv.OwnerID

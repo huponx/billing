@@ -343,7 +343,7 @@ func (s *Store) CreateBill(ctx context.Context, a Actor, req *billingv1.CreateBi
 	}
 	res, replayed, err := s.idempotent(ctx, a, req.GetIdempotencyKey(), "CreateBill", req, true, func(tx pgx.Tx) (Result, error) {
 		if assignee != a.UserID {
-			if err := requireMember(ctx, tx, a.WorkspaceID, assignee); err != nil {
+			if err := s.requireMember(ctx, a.WorkspaceID, assignee); err != nil {
 				return nil, err
 			}
 		}
@@ -447,7 +447,7 @@ func (s *Store) UpdateBill(ctx context.Context, a Actor, req *billingv1.UpdateBi
 			return nil, fieldErr("assignee_id", "a personal bill is assigned to its owner")
 		}
 		if assignee != b.AssigneeID {
-			if err := requireMember(ctx, tx, a.WorkspaceID, assignee); err != nil {
+			if err := s.requireMember(ctx, a.WorkspaceID, assignee); err != nil {
 				return nil, err
 			}
 		}
@@ -681,7 +681,7 @@ func (s *Store) TransferBillOwner(ctx context.Context, a Actor, req *billingv1.T
 		if err := checkVersion(req.GetExpectedVersion(), b.Version); err != nil {
 			return nil, err
 		}
-		if err := requireMember(ctx, tx, a.WorkspaceID, req.GetNewOwnerId()); err != nil {
+		if err := s.requireMember(ctx, a.WorkspaceID, req.GetNewOwnerId()); err != nil {
 			return nil, err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE billing_bills SET owner_id = $2::uuid, version = version + 1, updated_at = now() WHERE id = $1::uuid`, b.ID, req.GetNewOwnerId()); err != nil {

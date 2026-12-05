@@ -123,7 +123,7 @@ func TestJobsPublishWhatTheyChange(t *testing.T) {
 	shared := e.bill(e.member, 1_000_000, "2026-12-25", func(r *billingv1.CreateBillRequest) { r.AssigneeId = e.member.UserID })
 	_ = shared
 	e.template(e.member, func(r *billingv1.CreateTemplateRequest) { r.Name = "Mine" })
-	e.exec(`DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2`, e.ws, e.member.UserID)
+	e.dir.RemoveMember(e.ws, e.member.UserID)
 	drain()
 	e.ok(e.w.TransferOwners(ctx))
 	got := drain()
@@ -289,7 +289,7 @@ func TestHandOverTellsTheNewHolderNotTheOneWhoLeft(t *testing.T) {
 	e.template(e.member, func(r *billingv1.CreateTemplateRequest) { r.StartOn = "2027-06-10" }) // no bill yet
 	// only the assignee leaves: the owner has the bill already and is told nothing, the new assignee is
 	e.bill(e.admin, 300_000, "2027-02-25", func(r *billingv1.CreateBillRequest) { r.AssigneeId = e.member.UserID; r.Name = "Assigned" })
-	e.exec(`DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2`, e.ws, e.member.UserID)
+	e.dir.RemoveMember(e.ws, e.member.UserID)
 	e.ok(e.w.TransferOwners(ctx))
 	got := e.sentTo()
 	want := []string{"bill.assigned -> admin", "bill.assigned -> owner", "bill.assigned -> owner"}
@@ -305,7 +305,7 @@ func TestHandOverTellsTheNewHolderNotTheOneWhoLeft(t *testing.T) {
 	e2 := newEnv(t, "2026-11-15 05:00")
 	e2.setSwitches(true, false, true)
 	e2.bill(e2.member, 1_000_000, "2027-02-25", nil)
-	e2.exec(`DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2`, e2.ws, e2.member.UserID)
+	e2.dir.RemoveMember(e2.ws, e2.member.UserID)
 	e2.ok(e2.w.TransferOwners(ctx))
 	if got := e2.sentTo(); len(got) != 0 {
 		t.Errorf("assignment switch off: %v", got)

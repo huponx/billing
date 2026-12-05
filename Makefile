@@ -3,7 +3,7 @@ BIN ?= bin
 IMAGE_TAG  ?= dev
 IMAGE_REPO ?= ghcr.io/huponx
 # database of `make db` at the repo root; the store tests need it migrated (V74 and V75)
-TEST_DB ?= postgres://postgres:postgres@localhost:5432/app?sslmode=disable
+TEST_DB ?= postgres://postgres:postgres@localhost:5432/billing?sslmode=disable
 
 .PHONY: help tidy upgrade outdated test vet build run docker clean
 
