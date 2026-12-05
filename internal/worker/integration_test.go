@@ -99,6 +99,31 @@ func TestIntegrationSettingsAndUpdate(t *testing.T) {
 	}
 }
 
+func TestIntegrationDefaultAccount(t *testing.T) {
+	ie := newIEnv(t)
+	ctx := context.Background()
+	acc := uuid.NewString()
+	ie.invoice("A", `{"externalKey":"A","name":"Water","amountMinor":100000,"currency":"VND","dueOn":"2026-09-20","_settings":{"financeAccountId":"`+acc+`"}}`)
+	// a value that is not an account id is dropped, and so is none
+	ie.invoice("B", `{"externalKey":"B","name":"Gas","amountMinor":5000,"currency":"VND","dueOn":"2026-09-20","_settings":{"financeAccountId":"zzz"}}`)
+	ie.invoice("C", `{"externalKey":"C","name":"Net","amountMinor":5000,"currency":"VND","dueOn":"2026-09-20"}`)
+	ie.ok(ie.w.PollIntegration(ctx))
+	if ie.count(`SELECT count(*) FROM billing_bills WHERE connection_id = $1::uuid AND external_id = 'A' AND default_account_id = $2::uuid`, ie.conn, acc) != 1 {
+		t.Fatal("the default account was not stored")
+	}
+	if ie.count(`SELECT count(*) FROM billing_bills WHERE connection_id = $1::uuid AND external_id IN ('B', 'C') AND default_account_id IS NULL`, ie.conn) != 2 {
+		t.Fatal("a missing or bad account must leave none")
+	}
+	// the bill tells the app which account to offer
+	var id string
+	ie.ok(ie.pool.QueryRow(ctx, `SELECT id::text FROM billing_bills WHERE connection_id = $1::uuid AND external_id = 'A'`, ie.conn).Scan(&id))
+	got, err := ie.st.GetBill(ctx, ie.owner, &billingv1.GetBillRequest{WorkspaceId: ie.ws, BillId: id})
+	ie.ok(err)
+	if got.GetBill().GetDefaultAccountId() != acc {
+		t.Fatalf("default account %q", got.GetBill().GetDefaultAccountId())
+	}
+}
+
 func TestIntegrationKeepsPaidAndEditedBills(t *testing.T) {
 	ie := newIEnv(t)
 	ctx := context.Background()

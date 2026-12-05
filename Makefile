@@ -2,7 +2,7 @@ GO  ?= go
 BIN ?= bin
 IMAGE_TAG  ?= dev
 IMAGE_REPO ?= ghcr.io/huponx
-# database of `make up` in db-migration; the store tests need it migrated (V74 and V75)
+# database of `make db` at the repo root; the store tests need it migrated (V74 and V75)
 TEST_DB ?= postgres://postgres:postgres@localhost:5432/app?sslmode=disable
 
 .PHONY: help tidy upgrade outdated test vet build run docker clean
