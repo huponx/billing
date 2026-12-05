@@ -409,7 +409,7 @@ func (s *Store) CreateTemplate(ctx context.Context, a Actor, req *billingv1.Crea
 	}
 	res, replayed, err := s.idempotent(ctx, a, req.GetIdempotencyKey(), "CreateTemplate", req, true, func(tx pgx.Tx) (Result, error) {
 		if assignee != a.UserID {
-			if err := requireMember(ctx, tx, a.WorkspaceID, assignee); err != nil {
+			if err := s.requireMember(ctx, a.WorkspaceID, assignee); err != nil {
 				return nil, err
 			}
 		}
@@ -525,7 +525,7 @@ func (s *Store) UpdateTemplate(ctx context.Context, a Actor, req *billingv1.Upda
 			if t.Visibility == VisibilityPersonal && v != t.OwnerID {
 				return nil, fieldErr("assignee_id", "a personal template is assigned to its owner")
 			}
-			if err := requireMember(ctx, tx, a.WorkspaceID, v); err != nil {
+			if err := s.requireMember(ctx, a.WorkspaceID, v); err != nil {
 				return nil, err
 			}
 			t.AssigneeID = v
@@ -973,7 +973,7 @@ func (s *Store) TransferTemplateOwner(ctx context.Context, a Actor, req *billing
 		if err := checkVersion(req.GetExpectedVersion(), t.Version); err != nil {
 			return nil, err
 		}
-		if err := requireMember(ctx, tx, a.WorkspaceID, req.GetNewOwnerId()); err != nil {
+		if err := s.requireMember(ctx, a.WorkspaceID, req.GetNewOwnerId()); err != nil {
 			return nil, err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE billing_templates SET owner_id = $2::uuid, version = version + 1, updated_at = now() WHERE id = $1::uuid`, t.ID, req.GetNewOwnerId()); err != nil {

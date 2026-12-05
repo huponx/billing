@@ -83,6 +83,12 @@ type Billing struct {
 	ReconcileEvery   time.Duration `env:"BILLING_RECONCILE_EVERY" envDefault:"24h"`
 	// KeyPurgeEvery is how often the idempotency keys older than 7 days are deleted.
 	KeyPurgeEvery time.Duration `env:"BILLING_KEY_PURGE_EVERY" envDefault:"1h"`
+	// UserPurgeEvery is how often the data of deleted accounts is purged (needs BILLING_IDENTITY_ADDR).
+	UserPurgeEvery time.Duration `env:"BILLING_USER_PURGE_EVERY" envDefault:"10m"`
+	// OrphanSweepEvery is how often the rows of workspaces that no longer exist are removed (a delete that stopped half
+	// way, a page that kept a deleted workspace alive for a moment); 0 turns the sweep off. Needs the workspace
+	// directory.
+	OrphanSweepEvery time.Duration `env:"BILLING_ORPHAN_SWEEP_EVERY" envDefault:"6h"`
 	// AuditRetention is how long the activity trail ("recent activity") is kept; 0 keeps it for ever.
 	AuditRetention time.Duration `env:"BILLING_AUDIT_RETENTION" envDefault:"8760h"`
 }
@@ -128,6 +134,12 @@ func (c Billing) Validate() error {
 	}
 	if c.KeyPurgeEvery < time.Minute {
 		return fmt.Errorf("BILLING_KEY_PURGE_EVERY must be at least 1m")
+	}
+	if c.UserPurgeEvery < time.Minute {
+		return fmt.Errorf("BILLING_USER_PURGE_EVERY must be at least 1m")
+	}
+	if c.OrphanSweepEvery != 0 && c.OrphanSweepEvery < 10*time.Minute {
+		return fmt.Errorf("BILLING_ORPHAN_SWEEP_EVERY must be 0 (off) or at least 10m")
 	}
 	if c.AuditRetention != 0 && c.AuditRetention < 24*time.Hour {
 		return fmt.Errorf("BILLING_AUDIT_RETENTION must be 0 (keep for ever) or at least 24h")

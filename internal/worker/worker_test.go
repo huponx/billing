@@ -259,7 +259,7 @@ func TestNotificationIsClaimedOnceAndGoesToTheRightPeople(t *testing.T) {
 	}
 
 	// a member who left is not told; a partly paid bill gets the remaining reminder; a paid one nothing
-	e.exec(`DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2`, e.ws, e.admin.UserID)
+	e.dir.RemoveMember(e.ws, e.admin.UserID)
 	due2 := e.bill(e.member, 900_000, "2026-11-16", func(r *billingv1.CreateBillRequest) { r.AssigneeId = e.owner.UserID; r.Name = "Water" })
 	e.mustPay(e.member, due2.Id, 300_000, "")
 	paid := e.bill(e.member, 100_000, "2026-11-16", func(r *billingv1.CreateBillRequest) { r.Name = "Paid" })
@@ -602,7 +602,7 @@ func TestOwnerLeftSharedWorkIsHandedToTheWorkspaceOwner(t *testing.T) {
 		r.Visibility = store.VisibilityPersonal
 		r.Name = "Mine monthly"
 	})
-	e.exec(`DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2`, e.ws, e.member.UserID)
+	e.dir.RemoveMember(e.ws, e.member.UserID)
 
 	e.ok(e.w.TransferOwners(ctx))
 	owner := func(table, id string) string {

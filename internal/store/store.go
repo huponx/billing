@@ -3,8 +3,8 @@
 // payments, the adjustments, the reservation of a payment in flight) is written in ONE database transaction under the
 // lock of the bill row; the calls to Finance are made outside any transaction and never while a lock is held.
 //
-// The store reads workspace_members (who belongs to a workspace, to validate an assignee) and finance_settings (the time
-// zone to start from) and nothing else of the other services. It returns the protobuf messages of billing.v1 directly
+// The store reads only billing_* tables: who belongs to a workspace and how it is called come from the workspace
+// service (workspaceclient.Directory), names of users from identity (identityclient.Directory). It returns the protobuf messages of billing.v1 directly
 // and apperror errors (gRPC codes with stable reasons, see reasons.go).
 package store
 
@@ -20,6 +20,7 @@ import (
 	"github.com/huponx/gocommon/apperror"
 	"github.com/huponx/gocommon/financeclient"
 	"github.com/huponx/gocommon/idempotency"
+	"github.com/huponx/gocommon/identityclient"
 	"github.com/huponx/gocommon/recurrence"
 	"github.com/huponx/gocommon/workspaceclient"
 	"github.com/jackc/pgx/v5"
@@ -73,6 +74,9 @@ type Store struct {
 	now  func() time.Time
 	idem *idempotency.Store
 	fin  financeclient.Finance
+	// dir reads workspaces and their members; users reads names of identity users (nil: names are unknown).
+	dir   workspaceclient.Directory
+	users identityclient.Directory
 }
 
 // New connects and pings.
@@ -100,6 +104,13 @@ func NewFromPool(pool *pgxpool.Pool) *Store {
 // SetFinance sets the client of Finance: the calls of the user (accounts, categories, the transaction of a payment)
 // use the token of the request, the events and the reconciliation the token of the service.
 func (s *Store) SetFinance(f financeclient.Finance) { s.fin = f }
+
+// SetDirectory sets the client that reads workspaces (name, members) from the workspace service (service token, role
+// workspace_directory_reader).
+func (s *Store) SetDirectory(d workspaceclient.Directory) { s.dir = d }
+
+// SetUsers sets the client that reads users from identity (service token, role user_directory).
+func (s *Store) SetUsers(u identityclient.Directory) { s.users = u }
 
 // SetClock replaces the clock (tests).
 func (s *Store) SetClock(now func() time.Time) { s.now = now }
@@ -292,18 +303,21 @@ func audit(ctx context.Context, q querier, workspaceID, actorID, billID, templat
 // ---- workspace ----
 
 // isMember reports whether the user belongs to the workspace.
-func isMember(ctx context.Context, q querier, workspaceID, userID string) (bool, error) {
-	var ok bool
-	err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = $1 AND user_id = $2::uuid)`, workspaceID, userID).Scan(&ok)
+// The workspace service is asked (never a table of it).
+func (s *Store) isMember(ctx context.Context, workspaceID, userID string) (bool, error) {
+	if s.dir == nil {
+		return false, errors.New("billing store: the workspace directory is not set")
+	}
+	ok, _, err := s.dir.IsMember(ctx, workspaceID, userID)
 	return ok, err
 }
 
 // requireMember refuses a user who is not a member (an assignee, a new owner).
-func requireMember(ctx context.Context, q querier, workspaceID, userID string) error {
+func (s *Store) requireMember(ctx context.Context, workspaceID, userID string) error {
 	if err := checkUUID("user_id", userID); err != nil {
 		return err
 	}
-	ok, err := isMember(ctx, q, workspaceID, userID)
+	ok, err := s.isMember(ctx, workspaceID, userID)
 	if err != nil {
 		return err
 	}
@@ -315,8 +329,7 @@ func requireMember(ctx context.Context, q querier, workspaceID, userID string) e
 
 // ---- settings and the date of today ----
 
-// Timezone returns the time zone of a workspace. The first read stores it: the one of the Finance settings of the
-// workspace when there is one, the default otherwise.
+// Timezone returns the time zone of a workspace. The first read stores the default one.
 func (s *Store) Timezone(ctx context.Context, workspaceID string) (string, error) {
 	return s.timezone(ctx, s.pool, workspaceID)
 }
@@ -330,15 +343,7 @@ func (s *Store) timezone(ctx context.Context, q querier, workspaceID string) (st
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return "", wrapDB(err)
 	}
-	seed := DefaultTimezone
-	var ft string
-	// the Finance setting is a convenience: any failure (the table is not there, no row) means the default
-	if e := s.pool.QueryRow(ctx, `SELECT timezone FROM finance_settings WHERE workspace_id = $1`, workspaceID).Scan(&ft); e == nil {
-		if _, e := time.LoadLocation(ft); e == nil && ft != "" && ft != "Local" {
-			seed = ft
-		}
-	}
-	if _, err := q.Exec(ctx, `INSERT INTO billing_workspace_settings (workspace_id, timezone) VALUES ($1, $2) ON CONFLICT DO NOTHING`, workspaceID, seed); err != nil {
+	if _, err := q.Exec(ctx, `INSERT INTO billing_workspace_settings (workspace_id, timezone) VALUES ($1, $2) ON CONFLICT DO NOTHING`, workspaceID, DefaultTimezone); err != nil {
 		return "", wrapDB(err)
 	}
 	if err := q.QueryRow(ctx, `SELECT timezone FROM billing_workspace_settings WHERE workspace_id = $1`, workspaceID).Scan(&tz); err != nil {
